@@ -88,6 +88,65 @@ function stripLinkAnnotation(value) {
   return (value || '').replace(/<(?:mailto|tel):[^>]*>/gi, '').trim();
 }
 
+// Shopify Forms emails are "Label\n\nValue\n\nLabel\n\nValue…". Since 2026-11-24 there are
+// several registration forms ("Registration", "Registration-HSN", "Registration-general")
+// with different field order, "(optional)" label suffixes, and optional fields omitted
+// entirely when blank — so parse label/value lines in any order instead of relying on
+// "text between label A and label B".
+const FORM_LABELS = {
+  'first name':     'name',
+  'name':           'name',
+  'email':          'email',
+  'phone':          'phone',
+  'address':        'address',
+  'product':        'product_type',
+  'purchased from': 'purchased_from',
+  'purchase date':  'purchase_date',
+  'serial number':  'serial_number'
+};
+const FORM_STOP = /^(please upload|view submissions|manage form notifications|©)/i;
+
+function parseFormLines(text) {
+  const out = {};
+  let current = null;
+  const lines = (text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (FORM_STOP.test(line)) { current = null; continue; }
+    const key = FORM_LABELS[line.replace(/\s*\(optional\)\s*$/i, '').trim().toLowerCase()];
+    if (key && !(key in out)) { current = key; out[key] = []; continue; }
+    if (current) out[current].push(line);
+  }
+  const result = {};
+  for (const [k, v] of Object.entries(out)) result[k] = v.join(', ').trim();
+  return result;
+}
+
+function parseRegistration(description) {
+  const byLine = parseFormLines(description);
+  // Fallback: legacy Outlook-forwarded bodies where labels/values aren't on their own lines.
+  const legacy = byLine.email ? {} : {
+    name:          extractField(description, 'First name', 'Email'),
+    email:         extractField(description, 'Email', 'Phone'),
+    phone:         extractField(description, 'Phone', 'Address'),
+    address:       extractField(description, 'Address',    'Product'),
+    product_type:  extractField(description, 'Product',    'Purchased from'),
+    purchased_from:extractField(description, 'Purchased from', 'Purchase date'),
+    purchase_date: extractField(description, 'Purchase date',  'Serial number'),
+    serial_number: extractField(description, 'Serial number', 'Please upload')
+  };
+  const pick = k => (byLine[k] || legacy[k] || '').trim();
+  return {
+    name:           pick('name'),
+    email:          stripLinkAnnotation(pick('email')),
+    phone:          stripLinkAnnotation(pick('phone')),
+    address:        pick('address'),
+    product_type:   pick('product_type'),
+    purchased_from: pick('purchased_from'),
+    purchase_date:  pick('purchase_date'),
+    serial_number:  pick('serial_number')
+  };
+}
+
 function formatDate(dateString) {
   if (!dateString) return '';
   const months = {
@@ -143,7 +202,9 @@ function normalizePurchasedFrom(raw, orderNumber = '') {
     'shoppers drug mart': 'sdm',
     'other':              'purchaseotherusa'
   };
-  return map[raw.trim().toLowerCase()] || 'purchaseother';
+  // 'purchaseother' isn't an option on the Zendesk purchased_from dropdown — use the
+  // real "other" option for retailers we don't map (e.g. "Tiktok" on the general form).
+  return map[(raw || '').trim().toLowerCase()] || 'purchaseotherusa';
 }
 
 function addMonths(dateStr, monthsToAdd) {
@@ -206,16 +267,7 @@ app.post('/', async (req, res) => {
       return res.status(400).json({ error: 'ticket_id missing from payload' });
     }
 
-    const parsed = {
-      name:          extractField(description, 'First name', 'Email'),
-      email:         stripLinkAnnotation(extractField(description, 'Email', 'Phone')),
-      phone:         stripLinkAnnotation(extractField(description, 'Phone', 'Address')),
-      address:       extractField(description, 'Address',    'Product'),
-      product_type:  extractField(description, 'Product',    'Purchased from'),
-      purchased_from:extractField(description, 'Purchased from', 'Purchase date'),
-      purchase_date: extractField(description, 'Purchase date',  'Serial number'),
-      serial_number: extractField(description, 'Serial number', 'Please upload')
-    };
+    const parsed = parseRegistration(description);
 
     const emptyFields = Object.entries(parsed).filter(([,v]) => !v).map(([k]) => k);
     if (emptyFields.length) {
@@ -246,30 +298,38 @@ app.post('/', async (req, res) => {
     let user = await findZendeskUserByEmail(parsed.email);
     const existingWarranty = user?.user_fields?.warranty_expiration;
 
-    const eighteenMonthsOut   = new Date(formattedPurchaseDate);
-    eighteenMonthsOut.setMonth(eighteenMonthsOut.getMonth() + 18);
+    // Purchase date is optional on the general form. Without it, leave the warranty
+    // alone (new Date('') is Invalid Date and toISOString() would throw).
+    const eighteenMonthsOut = formattedPurchaseDate ? new Date(formattedPurchaseDate) : null;
+    const hasPurchaseDate   = eighteenMonthsOut && !isNaN(eighteenMonthsOut);
+    if (hasPurchaseDate) eighteenMonthsOut.setMonth(eighteenMonthsOut.getMonth() + 18);
     const existingWarrantyDate = existingWarranty ? new Date(existingWarranty) : null;
 
     const newWarrantyExpiration =
-      (!existingWarrantyDate || existingWarrantyDate < eighteenMonthsOut)
+      hasPurchaseDate && (!existingWarrantyDate || existingWarrantyDate < eighteenMonthsOut)
         ? eighteenMonthsOut.toISOString().split('T')[0]
         : null;
 
     if (newWarrantyExpiration) dailyStats.warrantyExtended++;
 
+    // Only send fields the form actually filled in, so an optional field left blank
+    // doesn't wipe what an earlier registration stored on the same customer.
+    const userFields = {
+      customeraddress:   parsed.address,
+      serial_number:     parsed.serial_number,
+      purchased_from:    parsed.purchased_from ? normalizePurchasedFrom(parsed.purchased_from, subject) : '',
+      purchase_date:     hasPurchaseDate ? formattedPurchaseDate : '',
+      registration_date: formattedCreatedAt,
+      product_type:      parsed.product_type ? normalizeProductType(parsed.product_type) : '',
+      ...(newWarrantyExpiration && { warranty_expiration: newWarrantyExpiration })
+    };
+    for (const k of Object.keys(userFields)) if (!userFields[k]) delete userFields[k];
+
     const userUpdates = {
-      name:  parsed.name,
-      phone: parsed.phone,
       email: parsed.email,
-      user_fields: {
-        customeraddress:   parsed.address,
-        serial_number:     parsed.serial_number,
-        purchased_from:    normalizePurchasedFrom(parsed.purchased_from, subject),
-        purchase_date:     formattedPurchaseDate,
-        registration_date: formattedCreatedAt,
-        product_type:      normalizeProductType(parsed.product_type),
-        ...(newWarrantyExpiration && { warranty_expiration: newWarrantyExpiration })
-      }
+      ...(parsed.name  && { name:  parsed.name }),
+      ...(parsed.phone && { phone: parsed.phone }),
+      user_fields: userFields
     };
 
     if (user) {
@@ -300,10 +360,11 @@ app.post('/', async (req, res) => {
       `Address:            ${parsed.address}`,
       `Serial Number:      ${parsed.serial_number}`,
       `Purchased From:     ${parsed.purchased_from}`,
-      `Purchase Date:      ${formattedPurchaseDate}`,
+      `Purchase Date:      ${hasPurchaseDate ? formattedPurchaseDate : '(not provided)'}`,
       `Registration Date:  ${formattedCreatedAt}`,
-      `Product Type:       ${parsed.product_type}`,
-      `Warranty Expiration:${newWarrantyExpiration || existingWarranty || 'unchanged'}`
+      `Product Type:       ${parsed.product_type || '(not provided)'}`,
+      `Warranty Expiration:${newWarrantyExpiration || existingWarranty || 'unchanged'}`,
+      ...(!hasPurchaseDate ? ['', 'No purchase date on the form, so the warranty expiration was not set. Check the proof of purchase.'] : [])
     ].join('\n');
 
     await zendeskRequest('put', `https://${ZENDESK_SUBDOMAIN}.zendesk.com/api/v2/tickets/${ticket_id}.json`, {

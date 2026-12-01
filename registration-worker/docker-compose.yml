@@ -8,6 +8,8 @@ services:
     ports:
       - "3003:3003"
     restart: always
+    volumes:
+      - ./server.js:/app/server.js:ro
     networks:
       - appt-net
 

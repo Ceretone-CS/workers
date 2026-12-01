@@ -63,25 +63,51 @@ def zd_headers():
     return {"Authorization": f"Bearer {get_zd_token()}", "Content-Type": "application/json"}
 
 
+_CANDIDATES = [s for s in [WEBHOOK_SECRET] + os.environ.get("WEBHOOK_SECRET_CANDIDATES", "").split(",") if s]
+
+
 def verify_hmac(body: bytes, hmac_header: str) -> bool:
-    digest   = hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).digest()
-    expected = base64.b64encode(digest).decode()
-    return hmac.compare_digest(expected, hmac_header or "")
+    for i, secret in enumerate(_CANDIDATES):
+        digest   = hmac.new(secret.encode(), body, hashlib.sha256).digest()
+        expected = base64.b64encode(digest).decode()
+        if hmac.compare_digest(expected, hmac_header or ""):
+            if i:
+                print(f"[HMAC] matched candidate #{i}", flush=True)
+            return True
+    print(f"[HMAC] no secret matched ({len(_CANDIDATES)} tried)", flush=True)
+    try:  # temporary: capture one rejected delivery for offline secret matching
+        with open("/tmp/last_rejected_webhook.json", "w") as fh:
+            json.dump({"hmac": hmac_header, "body_b64": base64.b64encode(body).decode()}, fh)
+    except Exception:
+        pass
+    return False
 
 
 def is_physical_return(payload: dict) -> bool:
-    """True only if at least one refund line item was physically returned to stock."""
+    """True if at least one refund line item was physically returned to stock."""
     for item in payload.get("refund_line_items", []):
         if item.get("restock_type") == "return":
             return True
     return False
 
 
+def is_return(payload: dict, order: dict) -> bool:
+    """Customer returned the product (rule set 2026-11-30).
+
+    Agents rarely tick restock, so restock_type alone misses ~90% of returns.
+    Returned = order not cancelled AND (fully refunded OR a line restocked as a return).
+    Partial refunds without a restock (e.g. 50%-keep-it offer) are NOT returns.
+    """
+    if order.get("cancelled_at"):
+        return False
+    return order.get("financial_status") == "refunded" or is_physical_return(payload)
+
+
 def get_shopify_order(order_id):
     resp = requests.get(
         f"{SHOPIFY_BASE}/orders/{order_id}.json",
         headers=SHOPIFY_HEADERS,
-        params={"fields": "id,email,customer"},
+        params={"fields": "id,email,customer,financial_status,cancelled_at"},
         timeout=30,
     )
     resp.raise_for_status()
@@ -129,15 +155,16 @@ def handle_refund():
 
     payload = json.loads(body)
 
-    if not is_physical_return(payload):
-        print(f"[Refund] Skipped — no physical return line items (order_id={payload.get('order_id')})")
-        return "ok", 200
-
     order_id = payload.get("order_id")
     if not order_id:
         return "ok", 200
 
     order = get_shopify_order(order_id)
+    if not is_return(payload, order):
+        print(f"[Refund] Skipped — not a return (order_id={order_id}, "
+              f"financial_status={order.get('financial_status')}, "
+              f"cancelled={bool(order.get('cancelled_at'))})", flush=True)
+        return "ok", 200
     email = (order.get("customer") or {}).get("email") or order.get("email")
     if not email:
         print(f"[Refund] No email for order {order_id}")
@@ -149,7 +176,7 @@ def handle_refund():
         return "ok", 200
 
     set_returned(user["id"], True)
-    print(f"[Refund] returned=true for {email} (zd_user={user['id']}, order={order_id})")
+    print(f"[Refund] returned=true for {email} (zd_user={user['id']}, order={order_id})", flush=True)
     return "ok", 200
 
 
@@ -175,7 +202,7 @@ def handle_order():
 
     set_returned(user["id"], False)
     remove_returned_tag(user["id"])
-    print(f"[Order] Cleared returned + tag for {email} (zd_user={user['id']})")
+    print(f"[Order] Cleared returned + tag for {email} (zd_user={user['id']})", flush=True)
     return "ok", 200
 
 
