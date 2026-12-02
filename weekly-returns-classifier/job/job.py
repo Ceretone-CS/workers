@@ -17,6 +17,8 @@ REVIEW_ID = os.environ.get("REVIEW_ID", "107Dy0vW6OlRxFzKAfx1rLo4yC0B9FxJUi9Rll8
 TAXONOMY_ID = os.environ.get("TAXONOMY_ID", "1eYVt82joOZFGrjDtbAF-rR4QI2ycs7BMuBlePkK1LFE")
 DETAILS_TAB = os.environ.get("DETAILS_TAB", "Untitled")
 REVIEW_TAB = "Review Queue"
+RETURN_LOG_ID = os.environ.get("RETURN_LOG_ID", "1wHqe7-xAyfrpQ6UxAM0cgvQTLMP20WqirIAC6_r09JE")
+RETURN_LOG_TAB = "Form Responses 1"
 SUMMARY_TAB = "Weekly Summary"
 REVIEW_LINK = f"https://docs.google.com/spreadsheets/d/{REVIEW_ID}/edit"
 MODEL = os.environ.get("CLASSIFIER_MODEL", "claude-sonnet-5")
@@ -455,8 +457,42 @@ def compute_flags(result, order, meta):
     return out
 
 
+# ---------------------------------------------------------------- Return Log cross-check
+def load_return_log_allowlist(sh):
+    """2026-12-01: only orders logged on the Return Log (Responses) sheet as Type=Return,
+    Product=Core One Pro, Status=Refunded should ever reach the Details sheet — found 13 rows
+    there that were Pending/Upgrade status, a different product (Eartips/Synvix), or not on the
+    log at all. Returns a set of order names WITHOUT the leading '#' (matching o.name.lstrip('#')).
+    The log can lag Shopify, so a real refund not yet logged just won't be in this set this run —
+    see the dedupe-against-`existing` step in main(): since `floor` below is a fixed anchor (never
+    advances) and only orders already written to the Details sheet get excluded, every future run
+    re-queries the same Postgres candidates and re-checks them against a freshly-fetched allowlist,
+    so nothing is permanently dropped — it just waits until the log catches up."""
+    rows = sh.get(RETURN_LOG_ID, f"'{RETURN_LOG_TAB}'!C2:AF5000")
+    allow = set()
+    for r in rows:
+        order, type_, product, status = g(r, 0).strip(), g(r, 3).strip(), g(r, 8).strip(), g(r, 29).strip()
+        if order and type_ == "Return" and product == "Core One Pro" and status == "Refunded":
+            allow.add(order.lstrip("#"))
+    return allow
+
+
 # ---------------------------------------------------------------- orders
 def find_orders(db, floor, wend, only=None):
+    # 2026-12-01: added the o.tags exclusion below, to stay in sync with gatehouse's wr_q.js fix —
+    # this query had no channel filter, so the manual fallback would also write affiliate/FSA/DME
+    # -tagged returns into the Details sheet alongside organic ones. Only affects rows written from
+    # here on; rows already in the sheet from before this fix aren't touched.
+    #
+    # 2026-12-01 (2nd pass): added three more untagged-but-not-organic exclusions found in the
+    # Aug1-Dec1 Shopify audit, mirroring gatehouse's wr_q.js: staff-created Draft Orders
+    # (source_name = 'shopify_draft_order' — several confirmed upgrade/exchange/marketplace-routed
+    # orders, not new organic sales), and $0 / fully-discounted orders (total_price = 0, or
+    # total_discounts >= subtotal_price) — this also catches CC14999-style test orders placed via
+    # a discount code (e.g. ForTestOrdersByVasiliy) instead of Shopify's own test flag, since that
+    # specific code zeroes the order total. Note: this DB mirror has no column for the discount-code
+    # text itself, so a future same-pattern test order that ISN'T $0 would NOT be caught by this
+    # rule — only Shopify's test flag and the $0 check guard against that category.
     sql = """
       select * from (
         select o.id, o.name, o.email, o.customer_email, o.created_at, o.financial_status, o.cancelled_at, o.fulfillment_status, o.tags,
@@ -466,6 +502,12 @@ def find_orders(db, floor, wend, only=None):
                (select min(f.delivered_at) from order_fulfillments f where f.order_id = o.id) as delivered
         from orders o
         where o.test is not true
+          and (o.tags is null or btrim(o.tags) = '')
+          and o.source_name is distinct from 'shopify_draft_order'
+          and not (
+            coalesce(o.total_price, 1) = 0
+            or (coalesce(o.subtotal_price, 0) > 0 and coalesce(o.total_discounts, 0) >= coalesce(o.subtotal_price, 0))
+          )
           and exists (select 1 from order_line_items l where l.order_id = o.id and l.title ilike '%Core One Pro%')
       ) x
       where first_refund is not null and first_refund >= :floor and first_refund < :wend
@@ -565,6 +607,10 @@ def main():
     only = {x.strip() for x in a.only.split(",") if x.strip()}
     orders = find_orders(db, dt.datetime.fromisoformat(a.floor), wend, only or None)
     db.close()
+    return_log_allow = load_return_log_allowlist(sh)
+    before_log_filter = len(orders)
+    orders = [o for o in orders if o["name"].lstrip("#") in return_log_allow]
+    log(f"Return Log filter: {before_log_filter - len(orders)} dropped (not Return+Core One Pro+Refunded on the log yet), {len(orders)} remain")
     if not a.ignore_sheet_dedupe:
         orders = [o for o in orders if o["name"].lstrip("#") not in existing]
     if a.limit:
